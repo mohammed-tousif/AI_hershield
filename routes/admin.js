@@ -35,7 +35,8 @@ const {
     communityDeletePost,
     communityDeleteAlert,
     sosListAll,
-    sosFindActive,
+    getAdminStats,
+    getAdminTrends,
     liveSessionsListAll,
     adminLogCreate,
     adminLogsList,
@@ -142,38 +143,15 @@ router.use(adminAuth);
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 router.get('/stats', async (req, res) => {
     try {
-        const [users, posts, alerts, incidents, sosList, activeSos, liveSessions] = await Promise.allSettled([
-            usersListAll(1000),
-            communityFindByKind('post', 200),
-            communityFindByKind('alert', 200),
-            incidentsFetchAll(200),
-            sosListAll(200),
-            Promise.resolve(null),
-            liveSessionsListAll(100),
-        ]);
+        res.json({ success: true, stats: await getAdminStats() });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
 
-        const val = (r) => (r.status === 'fulfilled' ? r.value : []);
-
-        const sosData    = val(sosList);
-        const activeNow  = (val(activeSos))?.userId ? [val(activeSos)] : (Array.isArray(val(activeSos)) ? val(activeSos) : []);
-        const liveSess   = val(liveSessions);
-
-        res.json({
-            success: true,
-            stats: {
-                totalUsers:        val(users).length,
-                totalPosts:        val(posts).length,
-                totalAlerts:       val(alerts).length,
-                totalIncidents:    val(incidents).length,
-                totalSosEvents:    sosData.length,
-                activeSosNow:      sosData.filter(s => s.status === 'active').length,
-                activeTracking:    liveSess.filter(s => s.status === 'active').length,
-                newUsersToday:     val(users).filter(u => {
-                    const d = new Date(u.createdAt || 0);
-                    return d.toDateString() === new Date().toDateString();
-                }).length,
-            },
-        });
+router.get('/trends', async (req, res) => {
+    try {
+        res.json({ success: true, trends: await getAdminTrends() });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });
     }
@@ -634,7 +612,7 @@ router.post('/broadcast', broadcastValidators, checkValidation, async (req, res)
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 router.get('/logs', async (req, res) => {
     try {
-        const logs = await adminLogsList(100);
+        const logs = await adminLogsList(req.query.limit === '6' ? 6 : 100);
         res.json({ success: true, logs });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });

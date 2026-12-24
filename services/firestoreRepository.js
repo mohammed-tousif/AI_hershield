@@ -334,6 +334,37 @@ async function trackingFindByUserId(userId, { limit = 10, status } = {}) {
     return list.slice(0, parseInt(limit, 10));
 }
 
+// One read per feed per process, including concurrent requests. Dropping the
+// promise on writes prevents an older in-flight read from repopulating it.
+const feedCache = new Map();
+async function readFeed(key, query) {
+    let entry = feedCache.get(key);
+    if (!entry || Date.now() >= entry.expires) {
+        entry = {
+            expires: Date.now() + 5 * 60000,
+            rows: query.get().then(snapshot => snapshot.docs.map(serializeDoc)),
+        };
+        feedCache.set(key, entry);
+    }
+    try {
+        return structuredClone(await entry.rows);
+    } catch (error) {
+        if (feedCache.get(key) === entry) feedCache.delete(key);
+        throw error;
+    }
+}
+
+async function recentIncidents(limit) {
+    const size = limit <= 30 ? 30 : 100;
+    const query = firestoreOrThrow().collection(COL.INCIDENTS).orderBy('createdAt', 'desc').limit(size);
+    return (await readFeed('recent' + size, query)).slice(0, limit);
+}
+
+function invalidateIncidents() {
+    feedCache.delete('recent30');
+    feedCache.delete('recent100');
+}
+
 async function incidentsFetchAll(max = MAX_INCIDENT_SCAN) {
     const db = firestoreOrThrow();
     const snap = await db.collection(COL.INCIDENTS).limit(max).get();
@@ -351,6 +382,7 @@ async function incidentsCreate(incident) {
     const id = incident._id;
     const payload = sanitizeIncidentPayloadForFirestore(writeIncident(incident));
     await db.collection(COL.INCIDENTS).doc(id).set(payload);
+    invalidateIncidents();
     return id;
 }
 
@@ -358,6 +390,7 @@ async function incidentsSave(incident) {
     const db = firestoreOrThrow();
     const payload = sanitizeIncidentPayloadForFirestore(writeIncident(incident));
     await db.collection(COL.INCIDENTS).doc(incident._id).set(payload, { merge: true });
+    invalidateIncidents();
 }
 
 async function communityInsert(doc) {
@@ -365,14 +398,17 @@ async function communityInsert(doc) {
     const id = doc._id;
     const payload = writeCommunity(doc);
     await db.collection(COL.COMMUNITY).doc(id).set(payload);
+    if (doc.kind === 'alert') feedCache.delete('alert');
     return id;
 }
 
 async function communityFindByKind(kind, limit) {
     const db = firestoreOrThrow();
     const lim = Math.min(parseInt(limit, 10) || 50, 200);
-    const snap = await db.collection(COL.COMMUNITY).where('kind', '==', kind).limit(200).get();
-    let rows = snap.docs.map((d) => serializeDoc(d));
+    const query = db.collection(COL.COMMUNITY).where('kind', '==', kind).limit(200);
+    const rows = kind === 'alert'
+        ? await readFeed('alert', query)
+        : (await query.get()).docs.map(serializeDoc);
     const toTime = (r) => {
         const c = r.createdAt;
         return c ? new Date(c).getTime() : 0;
@@ -790,6 +826,7 @@ async function usersListAll(limitN = 500) {
 async function incidentsDelete(docId) {
     const db = firestoreOrThrow();
     await db.collection(COL.INCIDENTS).doc(docId).delete();
+    invalidateIncidents();
 }
 
 async function communityDeletePost(docId) {
@@ -800,6 +837,7 @@ async function communityDeletePost(docId) {
 async function communityDeleteAlert(docId) {
     const db = firestoreOrThrow();
     await db.collection(COL.COMMUNITY).doc(docId).delete();
+    feedCache.delete('alert');
 }
 
 async function sosListAll(limitN = 200) {
@@ -831,7 +869,8 @@ async function adminLogCreate(entry) {
 
 async function adminLogsList(limitN = 100) {
     const db  = firestoreOrThrow();
-    const snap = await db.collection('hershield_admin_logs').limit(Math.min(limitN, 200)).get();
+    const snap = await db.collection('hershield_admin_logs')
+        .orderBy('timestamp', 'desc').limit(Math.min(limitN, 200)).get();
     const rows = snap.docs.map((d) => serializeDoc(d));
     rows.sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
     return rows;
@@ -898,6 +937,72 @@ async function computeDashboardStats() {
     return { communityMembers, totalSosAlerts, safeTrips, safeZones };
 }
 
+async function countDocuments(query) {
+    const snapshot = await query.count().get();
+    return snapshot.data().count;
+}
+
+async function getAdminStats() {
+    const db = firestoreOrThrow();
+    const users = db.collection(COL.USERS);
+    const community = db.collection(COL.COMMUNITY);
+    const sos = db.collection(COL.SOS_EVENTS);
+    const midnight = new Date();
+    midnight.setHours(0, 0, 0, 0);
+    const queries = {
+        totalUsers: users,
+        totalPosts: community.where('kind', '==', 'post'),
+        totalAlerts: community.where('kind', '==', 'alert'),
+        totalIncidents: db.collection(COL.INCIDENTS),
+        totalSosEvents: sos,
+        activeSosNow: sos.where('status', '==', 'active'),
+        activeTracking: db.collection(COL.LIVE_TRACKER).where('isTrackingActive', '==', true),
+        newUsersToday: users.where('createdAt', '>=', midnight),
+        pendingCount: users.where('verificationStatus', '==', 'pending'),
+    };
+    const counts = await Promise.all(Object.values(queries).map(countDocuments));
+    return Object.fromEntries(Object.keys(queries).map((key, i) => [key, counts[i]]));
+}
+
+// Cache completed UTC days separately so only today's three counts refresh.
+const historicalCounts = new Map();
+async function getAdminTrends() {
+    const db = firestoreOrThrow();
+    const today = new Date();
+    today.setUTCHours(0, 0, 0, 0);
+    async function series(collection, field) {
+        const buckets = {};
+        for (let offset = 13; offset >= 0; offset--) {
+            const start = new Date(today.getTime() - offset * 86400000);
+            const day = start.toISOString().slice(0, 10);
+            const key = collection + day;
+            let entry = historicalCounts.get(key);
+            if (!entry || Date.now() >= entry.expires) {
+                const end = new Date(start.getTime() + 86400000);
+                const query = db.collection(collection).where(field, '>=', start).where(field, '<', end);
+                entry = { expires: Date.now() + 3600000, value: countDocuments(query) };
+                if (offset) historicalCounts.set(key, entry);
+            }
+            try {
+                buckets[day] = await entry.value;
+            } catch (error) {
+                historicalCounts.delete(key);
+                throw error;
+            }
+        }
+        return buckets;
+    }
+    for (const [key, entry] of historicalCounts) {
+        if (entry.expires <= Date.now()) historicalCounts.delete(key);
+    }
+    const [users, sos, incidents] = await Promise.all([
+        series(COL.USERS, 'createdAt'),
+        series(COL.SOS_EVENTS, 'triggeredAt'),
+        series(COL.INCIDENTS, 'createdAt'),
+    ]);
+    return { users, sos, incidents };
+}
+
 module.exports = {
     firestoreOrThrow,
     isFirestoreConfigured,
@@ -916,6 +1021,9 @@ module.exports = {
     trackingUpdate,
     trackingFindByUserId,
     incidentsFetchAll,
+    recentIncidents,
+    getAdminStats,
+    getAdminTrends,
     incidentsGetById,
     incidentsCreate,
     incidentsSave,

@@ -1062,21 +1062,6 @@ function exportSelected(entity) {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 //  TREND CHARTS (Chart.js)
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-function bucketByDay(items, dateField, days = 14) {
-    const buckets = {};
-    const today = new Date();
-    for (let i = days - 1; i >= 0; i--) {
-        const d = new Date(today); d.setDate(d.getDate() - i);
-        buckets[d.toISOString().slice(0,10)] = 0;
-    }
-    (items||[]).forEach(it => {
-        const raw = getPath(it, dateField);
-        if (!raw) return;
-        const key = new Date(raw).toISOString().slice(0,10);
-        if (key in buckets) buckets[key]++;
-    });
-    return buckets;
-}
 
 // Self-contained inline-SVG sparkline — no external chart library, so these
 // panels always render regardless of CDN reachability, ad-blockers, or
@@ -1226,7 +1211,7 @@ function loadSection(name) {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 //  OVERVIEW
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-async function loadOverview() {
+async function loadOverview(statsOnly = false) {
     try {
         const { stats } = await api('/stats');
         document.getElementById('st-users').textContent     = stats.totalUsers;
@@ -1236,8 +1221,10 @@ async function loadOverview() {
         document.getElementById('st-tracking').textContent  = stats.activeTracking;
         document.getElementById('st-alerts').textContent    = stats.totalAlerts;
         const nu = document.getElementById('st-users-new');
-        if (stats.newUsersToday > 0) nu.textContent = '+' + stats.newUsersToday + ' today';
+        nu.textContent = stats.newUsersToday > 0 ? '+' + stats.newUsersToday + ' today' : '';
         const sa = document.getElementById('st-sos-active');
+        sa.textContent = '';
+        document.getElementById('navSosCount').style.display = 'none';
         if (stats.activeSosNow > 0) {
             sa.textContent = stats.activeSosNow + ' ACTIVE NOW';
             document.getElementById('navSosCount').style.display = '';
@@ -1260,22 +1247,19 @@ async function loadOverview() {
                 <div class="bar-track"><div class="bar-fill" style="width:${Math.round((val/max)*100)}%;background:${color};"></div></div>
                 <div class="bar-val">${val}</div>
             </div>`).join('');
-    } catch (e) { toast('Stats load failed: ' + e.message, 'error'); }
-
-    // Pending verifications badge
-    try {
-        const { verifications } = await api('/verifications?status=pending');
-        const pendingCount = (verifications || []).length;
+        const pendingCount = stats.pendingCount;
         const vb = document.getElementById('navVerificationCount');
         if (vb) {
             if (pendingCount > 0) { vb.style.display = ''; vb.textContent = pendingCount; }
             else vb.style.display = 'none';
         }
-    } catch (_) {}
+    } catch (e) { toast('Stats load failed: ' + e.message, 'error'); }
+
+    if (statsOnly) return;
 
     // Recent activity
     try {
-        const { logs } = await api('/logs');
+        const { logs } = await api('/logs?limit=6');
         const actionIcons = { BROADCAST:'bullhorn', DELETE_POST:'trash', CREATE_POST:'plus', DELETE_ALERT:'times' };
         document.getElementById('recentActivityList').innerHTML = (logs||[]).slice(0,6).map(l => `
             <div class="activity-item">
@@ -1289,17 +1273,12 @@ async function loadOverview() {
             </div>`).join('') || '<div class="empty"><i class="fas fa-history"></i>No actions yet</div>';
     } catch(_) {}
 
-    // Trend charts — also conveniently pre-populates the Users/SOS/Incidents
-    // module arrays so those tabs don't need to re-fetch if visited right after.
     try {
-        const [usersRes, sosRes, incidentsRes] = await Promise.all([api('/users'), api('/sos'), api('/incidents')]);
-        allUsers = usersRes.users || allUsers;
-        allSos = sosRes.events || allSos;
-        allIncidents = incidentsRes.incidents || allIncidents;
+        const { trends } = await api('/trends');
         const rootStyle = getComputedStyle(document.documentElement);
-        renderTrendChart('chartSignups', bucketByDay(allUsers, 'createdAt', 14), rootStyle.getPropertyValue('--accent').trim());
-        renderTrendChart('chartSos', bucketByDay(allSos, 'triggeredAt', 14), rootStyle.getPropertyValue('--red').trim());
-        renderTrendChart('chartIncidents', bucketByDay(allIncidents, 'createdAt', 14), rootStyle.getPropertyValue('--amber').trim());
+        renderTrendChart('chartSignups', trends.users, rootStyle.getPropertyValue('--accent').trim());
+        renderTrendChart('chartSos', trends.sos, rootStyle.getPropertyValue('--red').trim());
+        renderTrendChart('chartIncidents', trends.incidents, rootStyle.getPropertyValue('--amber').trim());
     } catch (e) {
         ['chartSignups', 'chartSos', 'chartIncidents'].forEach(id => {
             const el = document.getElementById(id);
@@ -2004,7 +1983,12 @@ async function runSmsTest() {
 //  INIT
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 loadOverview();
-setInterval(loadOverview, 30000);
+// Keep active SOS badges on the original 30-second schedule.
+let overviewTicks = 0;
+setInterval(() => {
+    overviewTicks = (overviewTicks + 1) % 10;
+    loadOverview(document.hidden || currentSection !== 'overview' || overviewTicks !== 0);
+}, 30000);
 </script>
 </body>
 </html>

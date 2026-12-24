@@ -2338,9 +2338,15 @@
         document.addEventListener('DOMContentLoaded', () => {
             loadDashboardStats();
             loadRecentAlerts();
-            setInterval(loadRecentAlerts, 15000);
+            setInterval(() => { if (!document.hidden) loadRecentAlerts(); }, 15000);
             loadSosHistory();
-            setInterval(loadSosHistory, 30000);
+            setInterval(() => { if (!document.hidden) loadSosHistory(); }, 30000);
+            document.addEventListener('visibilitychange', () => {
+                if (!document.hidden) {
+                    loadRecentAlerts();
+                    loadSosHistory();
+                }
+            });
             const refreshBtn = document.getElementById('refreshSosHistoryBtn');
             if (refreshBtn) refreshBtn.addEventListener('click', loadSosHistory);
         });

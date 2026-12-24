@@ -13,7 +13,7 @@ const {
     communityInsert,
     communityFindByKind,
     communityLikePost,
-    incidentsFetchAll,
+    recentIncidents,
     isFirestoreConfigured,
     usersPublicAvatars,
 } = require('../services/firestoreRepository');
@@ -254,7 +254,7 @@ router.post('/alerts', alertValidators, checkValidation, async (req, res) => {
 // ── GET /alerts ───────────────────────────────────────────────────────────────
 router.get('/alerts', async (req, res) => {
     try {
-        const limit = parseInt(req.query.limit || '20', 10);
+        const limit = Math.max(1, Math.min(parseInt(req.query.limit, 10) || 20, 100));
         if (!isFirestoreConfigured()) {
             return res.json({ success: true, alerts: [], degraded: true,
                 message: 'Firestore not configured.' });
@@ -270,7 +270,7 @@ router.get('/alerts', async (req, res) => {
 
         let incidentAlerts = [];
         try {
-            const all = await incidentsFetchAll();
+            const all = await recentIncidents(limit);
             incidentAlerts = all
                 .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
                 .slice(0, limit)
@@ -312,7 +312,7 @@ router.get('/alerts', async (req, res) => {
  */
 router.get('/incident-reports', async (req, res) => {
     try {
-        const limit = Math.min(parseInt(req.query.limit || '30', 10), 100);
+        const limit = Math.max(1, Math.min(parseInt(req.query.limit, 10) || 30, 100));
 
         if (!isFirestoreConfigured()) {
             return res.json({ success: true, reports: [], degraded: true,
@@ -330,10 +330,8 @@ router.get('/incident-reports', async (req, res) => {
             other:               'Other',
         };
 
-        const all = await incidentsFetchAll();
+        const all = await recentIncidents(limit);
         const reports = all
-            .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
-            .slice(0, limit)
             .map((inc) => ({
                 _id:          inc._id,
                 incidentType: inc.incidentType || 'other',

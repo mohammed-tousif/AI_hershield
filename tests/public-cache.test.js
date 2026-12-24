@@ -146,3 +146,72 @@ test('Community author pictures: one batched read, cached, refreshed when the au
     await repo.usersSave({ _id: 'amy', email: 'amy@example.test', profilePicture: 'https://res.cloudinary.com/demo/amy-new.jpg' });
     assert.equal((await repo.usersPublicAvatars({ uids: ['amy'] })).get('uid:amy'), 'https://res.cloudinary.com/demo/amy-new.jpg');
 });
+
+test('Admin overview uses nine counts and no document downloads', async () => {
+    const before = { ...calls };
+    const stats = await repo.getAdminStats();
+    assert.equal(stats.totalUsers, col(repo.COL.USERS).size);
+    assert.equal(calls.count - before.count, 9);
+    assert.equal(calls.get, before.get);
+});
+
+test('Incident feed shares bounded reads, isolates callers and refreshes after writes', async () => {
+    const queries = [];
+    const original = fakeDb.collection;
+    fakeDb.collection = name => ({
+        ...original(name),
+        orderBy: (field, direction) => ({
+            limit: size => ({
+                get: async () => {
+                    queries.push([field, direction, size]);
+                    return { docs: [...col(name)].slice(0, size).map(([id, data]) => ({
+                        exists: true, id, data: () => data,
+                    })) };
+                },
+            }),
+        }),
+    });
+    try {
+        col(repo.COL.INCIDENTS).set('first', { reporterName: 'Original' });
+        const [a, b] = await Promise.all([repo.recentIncidents(30), repo.recentIncidents(20)]);
+        assert.deepEqual(queries, [['createdAt', 'desc', 30]]);
+        a[0].reporterName = 'Anonymous';
+        assert.equal(b[0].reporterName, 'Original');
+        await repo.incidentsCreate({ _id: 'second', createdAt: new Date() });
+        assert.equal((await repo.recentIncidents(30)).length, 2);
+        assert.equal(queries.length, 2);
+    } finally {
+        fakeDb.collection = original;
+        col(repo.COL.INCIDENTS).clear();
+    }
+});
+
+test('Trend charts reuse completed days and refresh today on each request', async () => {
+    const original = fakeDb.collection;
+    const ranges = [];
+    fakeDb.collection = name => ({
+        where: (field, op, start) => ({
+            where: (endField, endOp, end) => ({
+                count: () => ({
+                    get: async () => {
+                        assert.equal(field, endField);
+                        assert.equal(op, '>=');
+                        assert.equal(endOp, '<');
+                        assert.equal(end - start, 86400000);
+                        ranges.push([name, field, start]);
+                        return { data: () => ({ count: 2 }) };
+                    },
+                }),
+            }),
+        }),
+    });
+    try {
+        const trends = await repo.getAdminTrends();
+        assert.equal(ranges.length, 42);
+        assert.equal(Object.keys(trends.users).length, 14);
+        assert.deepEqual(await repo.getAdminTrends(), trends);
+        assert.equal(ranges.length, 45);
+    } finally {
+        fakeDb.collection = original;
+    }
+});
