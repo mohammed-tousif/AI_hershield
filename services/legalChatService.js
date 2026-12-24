@@ -53,11 +53,29 @@ function getClient() {
 // even for casual safety questions it was explicitly told to answer briefly.
 // Routing to a genuinely separate, short prompt is far more reliable than
 // hoping the model self-selects the right branch of one long prompt.
-const LEGAL_KEYWORDS = /\b(harass(ment|ing)?|stalk(ing|er)?|assault(ed)?|rape[ds]?|molest(ed|ation)?|abuse[ds]?|hit(ting)?|beat(ing|en)?|threat(en(ed|ing)?)?|touch(ed|ing)?|grop(ed|ing)|dowry|traffick(ed|ing)?|kidnap(ped|ping)?|acid attack|workplace|posh|fir\b|section \d|charges?\b|legal (right|action|advice)|file a (case|complaint)|police complaint|domestic violence|cyberstalk|revenge porn)\b/i;
+const LEGAL_KEYWORDS = /\b(harass(ment|ing)?|stalk(ing|er)?|assault(ed)?|rape[ds]?|molest(ed|ation)?|abuse[ds]?|hit(ting)?|beat(ing|en)?|threat(?:s|en(?:ed|ing)?)?|touch(ed|ing)?|grop(ed|ing)|dowry|traffick(ed|ing)?|kidnap(ped|ping)?|acid attack|workplace|posh|fir\b|section \d|charges?\b|legal (right|action|advice)|file a (case|complaint)|police complaint|domestic violence|cyberstalk|revenge porn|bns|bnss|ipc|crpc|pocso|it act|dv act|indian law|criminal law)\b/i;
+const SAFETY_KEYWORDS = /\b(women(?:'s)? safety|personal safety|my safety|safety (?:map|resources?|features?|app)|safe (?:place|zone|area|route|street|to walk|to travel)|stay safe|keep me safe|feel(?:ing)? (?:safe|unsafe|scared|afraid|in danger)|unsafe|in danger|danger right now|emergency (?:alert|contact|number|services?)|in an emergency|sos|helpline|112|181|police (?:station|complaint)|(?:call|contact) the police|nearest police station|threatening me|threats? (?:from|against|to me|online)|being followed|following me|someone (?:is )?(?:following|threatening|harassing|stalking|hurting|attacking) me|protect me|share my location|travel safely|walk safely)\b/i;
+const GREETING_OR_IDENTITY = /^(?:hi|hello|hey|good morning|good afternoon|good evening|who are you|what is your name|what can you do|what do you help with|can you help me)[.!?\s]*$/i;
+const OFF_TOPIC_TECH = /\b(?:python|javascript|html|css|programming|write code|coding|debug(?:ging)?)\b/i;
+const SCOPE_REDIRECT = "I'm LexaShield, HerShield's women's safety and legal guidance assistant. I can help with immediate personal-safety concerns, women's safety resources, HerShield safety features, emergencies, and related Indian legal information. I can't answer unrelated general-knowledge or coding questions, but you can ask me about a safety concern or legal issue.";
 
 function isLegalQuery(message) {
     return LEGAL_KEYWORDS.test(message || '');
 }
+
+function isKnownTopic(incidentContext) {
+    return LEGAL_TOPICS.some(topic => topic.id === incidentContext);
+}
+
+function isInScopeQuery(message) {
+    const text = sanitizeInput(message);
+    if (OFF_TOPIC_TECH.test(text)) return false;
+    return isLegalQuery(text) || SAFETY_KEYWORDS.test(text) || GREETING_OR_IDENTITY.test(text);
+}
+
+const SCOPE_RULES = `
+STRICT SCOPE: You are only a women's/personal safety and related legal assistant for HerShield. Answer only immediate safety concerns, women's safety resources, HerShield safety features, emergencies, and related Indian legal guidance. Never answer unrelated general-knowledge, coding, or other off-topic requests; briefly explain your scope and invite a relevant question instead. For a greeting or identity question, answer briefly and redirect helpfully.
+`.trim();
 
 // ── Safety Prompt (greetings + general "I feel unsafe, what do I do" queries) ──
 // Deliberately short and narrow in scope so the model can't drift into the
@@ -77,6 +95,7 @@ Rules:
 3. If no such list is provided, give brief general guidance (move to a well-lit/crowded public place — a shop, hotel lobby, petrol station — stay on the phone with someone you trust) and, on its own short paragraph, mention HerShield's own Safety Map, Live Tracker, and Emergency Alert/SOS button as the tools for finding/sharing real location info.
 4. For a plain greeting with no safety concern at all, just reply warmly in 1-2 sentences and ask what's going on — skip points 1-3 entirely, no need for line breaks on something this short.
 5. Never invent a specific real-world place name that isn't in a provided REAL NEARBY LOCATIONS list.
+6. Follow the STRICT SCOPE rules below; do not answer unrelated questions.
 `.trim();
 
 // ── System Prompt (actual legal questions / named incidents) ────────────────────
@@ -297,13 +316,14 @@ function formatNearbyLocationsContext(nearbyLocations) {
 function buildMessages(userMessage, history, incidentContext, nearbyLocations) {
     // A topic chip (incidentContext set) always means a real legal topic was
     // chosen; otherwise classify the typed message itself.
-    const useLegalPrompt = !!incidentContext || isLegalQuery(userMessage);
+    const useLegalPrompt = isKnownTopic(incidentContext) || isLegalQuery(userMessage);
 
     let systemContent = useLegalPrompt
-        ? (incidentContext
+        ? (isKnownTopic(incidentContext)
             ? `${SYSTEM_PROMPT}\n\n[CONTEXT: The user has reported a "${incidentContext}" incident on HerShield. Tailor your response to this context.]`
             : SYSTEM_PROMPT)
         : SAFETY_PROMPT;
+    systemContent += `\n\n${SCOPE_RULES}`;
     systemContent += formatNearbyLocationsContext(nearbyLocations);
 
     const recent = Array.isArray(history)
@@ -338,6 +358,10 @@ function buildMessages(userMessage, history, incidentContext, nearbyLocations) {
 async function chat(userMessage, history = [], incidentContext = null, nearbyLocations = null) {
     if (!userMessage || userMessage.trim().length === 0) {
         throw Object.assign(new Error('Message cannot be empty.'), { statusCode: 400 });
+    }
+
+    if (!isInScopeQuery(userMessage)) {
+        return { content: SCOPE_REDIRECT, model: null, tokensUsed: 0 };
     }
 
     const client   = getClient();
@@ -391,7 +415,7 @@ function getTopics() {
  * Health check — verifies Groq API key is set and model is reachable.
  */
 async function healthCheck() {
-    const result = await chat('Hello, respond with "OK" only.', [], null);
+    const result = await chat('Hello', [], null);
     return { ok: true, model: result.model };
 }
 

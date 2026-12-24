@@ -32,12 +32,14 @@ test('Stored user text shows as typed and can never break out of an HTML attribu
 
 // ── LexaShield model fallback with a fake Groq SDK ──
 const calls = [];
+const requests = [];
 let unavailable = new Set(['llama-3.3-70b-versatile']);
 let nextError = null;
 class FakeGroq {
     constructor() {
         this.chat = { completions: { create: async (req) => {
             calls.push(req.model);
+            requests.push(req);
             if (nextError) { const e = nextError; nextError = null; throw e; }
             if (unavailable.has(req.model)) throw Object.assign(new Error('404 model'), { status: 404, error: { error: { code: 'model_not_found' } } });
             return { model: req.model, choices: [{ message: { content: 'answer' } }], usage: { total_tokens: 10 } };
@@ -62,4 +64,58 @@ test('LexaShield falls back from a retired Groq model and remembers the working 
 test('LexaShield does not hide real failures (bad key, rate limit) behind the fallback', async () => {
     nextError = Object.assign(new Error('401 invalid api key'), { status: 401, error: { error: { code: 'invalid_api_key' } } });
     await assert.rejects(legal.chat('hello'), /invalid api key/);
+});
+
+test('LexaShield redirects unrelated knowledge and coding questions without calling the model', async () => {
+    calls.length = 0;
+    requests.length = 0;
+
+    const python = await legal.chat('What is Python?');
+    const htmlCss = await legal.chat('Can you write HTML and CSS code for me?');
+    const foodSafety = await legal.chat('Is it safe to eat raw cookie dough?');
+
+    assert.equal(python.content, htmlCss.content);
+    assert.equal(python.content, foodSafety.content);
+    assert.match(python.content, /women's safety and legal guidance assistant/i);
+    assert.match(python.content, /can't answer unrelated general-knowledge or coding questions/i);
+    assert.equal(python.tokensUsed, 0);
+    assert.deepEqual(calls, []);
+});
+
+test('LexaShield distinguishes personal safety from unrelated use of the word safe', async () => {
+    calls.length = 0;
+    requests.length = 0;
+
+    await legal.chat('Is it safe to eat raw cookie dough?');
+    assert.deepEqual(calls, []);
+
+    await legal.chat('How can I stay safe walking home alone?');
+    assert.equal(calls.length, 1);
+    assert.match(requests[0].messages[0].content, /safety assistant/i);
+});
+
+test('LexaShield keeps safety, legal, and recognized topic prompts in scope', async () => {
+    calls.length = 0;
+    requests.length = 0;
+
+    await legal.chat('Someone is following me right now. What should I do?');
+    assert.match(requests[0].messages[0].content, /STRICT SCOPE/);
+    assert.match(requests[0].messages[0].content, /CALL 112 IMMEDIATELY/);
+
+    await legal.chat('What does POCSO say about reporting abuse?');
+    assert.match(requests[1].messages[0].content, /YOUR LEGAL EXPERTISE/);
+
+    await legal.chat('Someone is stalking me. What legal action can I take?', [], 'stalking');
+    assert.match(requests[2].messages[0].content, /YOUR LEGAL EXPERTISE/);
+    await legal.chat('I feel unsafe. What should I do?', [], 'python');
+    assert.match(requests[3].messages[0].content, /safety assistant/i);
+    assert.doesNotMatch(requests[3].messages[0].content, /CONTEXT: The user has reported a "python"/);
+    assert.equal(calls.length, 4);
+});
+
+test('An unknown incident context cannot bypass the chatbot scope gate', async () => {
+    calls.length = 0;
+    const result = await legal.chat('What is Python?', [], 'python');
+    assert.match(result.content, /can't answer unrelated general-knowledge or coding questions/i);
+    assert.deepEqual(calls, []);
 });
